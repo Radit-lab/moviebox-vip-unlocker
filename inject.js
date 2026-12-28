@@ -19,6 +19,43 @@
     }
   }
 
+  // --- v1.8.0: app-shell bridge stub -------------------------------------
+  // the site decides how strict to be by looking for a native-app bridge:
+  //   I_ = typeof window < "u" && (window.hola_navigator || window.lookr_navigator)
+  // when that bridge exists the app sends X-Vip-Restrict: 0 + X-Source: hola
+  // and forces playConfig.maxResolution to 10000, and the server hands back
+  // every resolution unlocked (verified live: 360/480/1080 all with urls,
+  // freeNum 999, no DASH lock). a normal browser tab has no bridge, so it
+  // gets the locked variant: 1080 arrives with url:"" and playback stops at
+  // the 360s preview mark. defining a no-op bridge makes the site take the
+  // app code path on its own - no response surgery required for that part.
+  // the stub answers every property with a no-op function so the site's
+  // optional calls (mediaDetectResult2, forYouListResult, ...) never throw.
+  function installAppShell() {
+    if (window.hola_navigator || window.lookr_navigator) return; // real bridge present
+    const stub = new Proxy({}, {
+      get(t, p) {
+        if (p in t) return t[p];
+        if (typeof p === 'symbol') return undefined;
+        return function () { return undefined; };
+      },
+      set(t, p, v) { t[p] = v; return true; }
+    });
+    try {
+      Object.defineProperty(window, 'hola_navigator', { value: stub, configurable: true });
+    } catch (e) { }
+    try {
+      Object.defineProperty(window, 'lookr_navigator', { value: stub, configurable: true });
+    } catch (e) { }
+  }
+
+  function removeAppShell() {
+    // I_ is read once at module load, so this only takes effect on the next
+    // navigation - that's fine, the toggle is a reload-away anyway
+    try { delete window.hola_navigator; } catch (e) { window.hola_navigator = undefined; }
+    try { delete window.lookr_navigator; } catch (e) { window.lookr_navigator = undefined; }
+  }
+
   // --- popup / popunder blocker (v1.5.0 / v1.6.0) ---
   // only verified ad/popunder domains from captured network evidence. the
   // block only happens for window.open() targets on these domains while the
@@ -65,8 +102,8 @@
   }
 
   function setActive(on) {
-    if (on) installPopupBlocker();
-    else restorePopupBlocker();
+    if (on) { installPopupBlocker(); installAppShell(); }
+    else { restorePopupBlocker(); removeAppShell(); }
   }
 
   // v1.7.1: the site also renders the premium gate from the /subject/play
@@ -76,16 +113,60 @@
     try {
       const j = JSON.parse(json);
       const d = j && j.data;
-      if (d && typeof d === 'object') {
-        if (d.vipLocked !== undefined) d.vipLocked = false;
-        if (d.limited !== undefined) d.limited = false;
-        if (d.freeNum !== undefined) d.freeNum = 99999;
-        if (d.limitedCode) d.limitedCode = '';
+      if (!d || typeof d !== 'object') return json;
+      if (d.vipLocked !== undefined) d.vipLocked = false;
+      if (d.limited !== undefined) d.limited = false;
+      if (d.freeNum !== undefined) d.freeNum = 99999;
+      if (d.shareUnlocked !== undefined) d.shareUnlocked = true;
+      if (d.limitedCode) d.limitedCode = '';
+      // v1.8.0: the server caps playback with playConfig.maxResolution and
+      // flags each stream/dash entry individually. a bare top-level flip is
+      // not enough any more - the quality list still renders locked.
+      if (d.playConfig && typeof d.playConfig === 'object') {
+        d.playConfig.maxResolution = 10000;
+        d.playConfig.adFree = true;
       }
+      ['streams', 'dash', 'hls'].forEach(function (k) {
+        const arr = Array.isArray(d[k]) ? d[k] : [];
+        arr.forEach(function (s) {
+          if (s && typeof s === 'object') {
+            if (s.vipLocked !== undefined) s.vipLocked = false;
+            if (s.vip_locked !== undefined) s.vip_locked = false;
+          }
+        });
+      });
+      // v1.8.0: hand the unlocked stream list to content.js. the isolated-world
+      // script cannot see this response, and its own re-fetch of /subject/play
+      // comes back stripped (no auth headers -> single placeholder stream), so
+      // the highest unlocked url has to travel through the shared window.
+      stashBestStream(d);
       return JSON.stringify(j);
     } catch (e) {
       return json;
     }
+  }
+
+  function stashBestStream(d) {
+    try {
+      let best = null, bestRes = -1;
+      const consider = function (s) {
+        if (!s || typeof s !== 'object' || !s.url) return;
+        if (s.vipLocked || s.vip_locked) return;
+        const r = parseInt(String(s.resolutions || '').split(',')[0], 10) || 0;
+        if (r > bestRes) { bestRes = r; best = { url: s.url, resolutions: s.resolutions, format: s.format }; }
+      };
+      (Array.isArray(d.streams) ? d.streams : []).forEach(consider);
+      (Array.isArray(d.dash) ? d.dash : []).forEach(consider);
+      (Array.isArray(d.hls) ? d.hls : []).forEach(consider);
+      if (!best) return;
+      // isolated world can't read MAIN-world globals, so the hand-off goes
+      // through localStorage (shared per origin) + a CustomEvent for immediacy
+      window.__mbUnlockedStream = best;
+      try { localStorage.setItem('mbUnlockedStream', JSON.stringify(best)); } catch (e) { }
+      try {
+        window.dispatchEvent(new CustomEvent('mbUnlockedStream', { detail: best }));
+      } catch (e) { }
+    } catch (e) { }
   }
 
   function rewriteDetail(json) {
@@ -95,23 +176,24 @@
       if (!d || typeof d !== 'object') return json;
       // v1.7.1: the site now sometimes returns accessStrategy=null and gates
       // by its absence, so inject a free strategy when missing
-      if (d.accessStrategy === null || d.accessStrategy === undefined) {
-        d.accessStrategy = {
-          previewSeconds: 0,
-          freeEpisodeCount: 99999,
-          ruleType: 0,
-          accessType: 0
-        };
+      if (d.accessStrategy === null || d.accessStrategy === undefined || typeof d.accessStrategy !== 'object') {
+        d.accessStrategy = {};
       }
       const s = d.accessStrategy;
-      if (s && typeof s === 'object') {
-        if (typeof s.previewSeconds === 'number' && s.previewSeconds > 0) {
-          s.previewSeconds = 0; // 5 min clamp -> gone
-        }
-        s.freeEpisodeCount = 99999;
-        s.ruleType = 0;
+      // v1.8.0: requiredVipLevel is a new gate field next to previewSeconds
+      if (typeof s.previewSeconds === 'number' && s.previewSeconds > 0) {
+        s.previewSeconds = 0; // 5 min clamp -> gone
+      }
+      s.freeEpisodeCount = 99999;
+      s.ruleType = 0;
+      s.requiredVipLevel = 0;
+      if (d.subject && d.subject.accessStrategy && typeof d.subject.accessStrategy === 'object') {
+        d.subject.accessStrategy.previewSeconds = 0;
       }
       if (d.watchTimeLimit) d.watchTimeLimit = 0;
+      // v1.8.0: ad-unlock gate ("watch an ad to unlock this episode")
+      if (d.adUnlockRequired !== undefined) d.adUnlockRequired = false;
+      if (d.unlockEpisodeCount !== undefined) d.unlockEpisodeCount = 0;
       return JSON.stringify(j);
     } catch (e) {
       return json; // not valid json or already broken, just pass it through

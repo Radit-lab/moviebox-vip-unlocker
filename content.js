@@ -145,7 +145,33 @@
   }
 
   // --- auto 1080p upgrade ---
-  // re-arms itself when you switch episodes (lastUpgradedKey changes)
+  // v1.8.0: re-fetching /subject/play from the isolated world comes back
+  // stripped (single placeholder stream, no auth headers), so prefer the
+  // unlocked stream inject.js stashed while rewriting the real response.
+  // lastUpgradedKey changes when you switch episodes, which re-arms this.
+  let stashedStream = null;
+  function readStash() {
+    // poll localStorage as well as the event: the play response can land
+    // before or after this script loads, and the two orders differ by race
+    try {
+      const raw = localStorage.getItem('mbUnlockedStream');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.url) stashedStream = parsed;
+      }
+    } catch (e) { }
+  }
+  readStash();
+  window.addEventListener('mbUnlockedStream', function (e) {
+    if (e && e.detail && e.detail.url) stashedStream = e.detail;
+  });
+
+  // v1.8.0: the player owns its <video> and can reset src back to the free
+  // tier after we swap, so allow a few retries per target instead of giving
+  // up on the first attempt.
+  const upgradeAttempts = {};
+  const MAX_UPGRADE_ATTEMPTS = 3;
+
   async function upgradeTo1080() {
     const v = document.querySelector('video');
     if (!v) return;
@@ -153,36 +179,40 @@
     if (!t) return;
     const key = t.subjectId + '_' + t.se + '_' + t.ep;
     // already on 1080 for this target? done
-    if (v.videoWidth >= 1920 && v.videoHeight >= 1080 && lastUpgradedKey === key) return;
-
-    try {
-      const dp = encodeURIComponent((location.pathname || '').replace(/^\//, ''));
-      const url = API_BASE + '/subject/play?subjectId=' + t.subjectId + '&se=' + t.se + '&ep=' + t.ep + '&detailPath=' + dp + '&streamSignType=1';
-      const r = await fetch(url, { headers: { accept: 'application/json' } });
-      const j = await r.json();
-      const streams = (j.data && j.data.streams) || [];
-      const s1080 = streams.find((x) => String(x.resolutions) === '1080' && x.url);
-      if (!s1080) return; // no 1080 for this one, leave it alone
-
-      // only swap if the player is still below 1080
-      if (v.videoWidth >= 1920 && v.videoHeight >= 1080) {
-        lastUpgradedKey = key;
-        return;
-      }
+    if (v.videoWidth >= 1920 && v.videoHeight >= 1080) {
       lastUpgradedKey = key;
-      v.pause();
-      try { v.srcObject = null; } catch (e) { }
-      v.removeAttribute('src');
-      v.load();
-      v.src = s1080.url;
-      v.play().catch(function () { });
-    } catch (e) {
-      // meh, it'll retry on the next poll
+      return;
     }
+    if ((upgradeAttempts[key] || 0) >= MAX_UPGRADE_ATTEMPTS) return;
+
+    let s1080 = null;
+    if (stashedStream && stashedStream.url) {
+      s1080 = stashedStream;
+    } else {
+      try {
+        const dp = encodeURIComponent((location.pathname || '').replace(/^\//, ''));
+        const url = API_BASE + '/subject/play?subjectId=' + t.subjectId + '&se=' + t.se + '&ep=' + t.ep + '&detailPath=' + dp + '&streamSignType=1';
+        const r = await fetch(url, { headers: { accept: 'application/json' } });
+        const j = await r.json();
+        const streams = (j.data && j.data.streams) || [];
+        s1080 = streams.find((x) => String(x.resolutions) === '1080' && x.url) || null;
+      } catch (e) { /* next poll */ }
+    }
+    if (!s1080 || !s1080.url) return; // no usable stream for this one, leave it alone
+
+    upgradeAttempts[key] = (upgradeAttempts[key] || 0) + 1;
+    lastUpgradedKey = key;
+    v.pause();
+    try { v.srcObject = null; } catch (e) { }
+    v.removeAttribute('src');
+    v.load();
+    v.src = s1080.url;
+    v.play().catch(function () { });
   }
 
   function tryUpgrade() {
     if (!enabled) return;
+    readStash();
     const v = document.querySelector('video');
     if (v && v.readyState >= 1) upgradeTo1080();
   }
@@ -198,28 +228,33 @@
     if (!gateGone) return;
     const t = currentTarget();
     if (!t) return;
-    try {
-      const dp = encodeURIComponent((location.pathname || '').replace(/^\//, ''));
-      const url = API_BASE + '/subject/play?subjectId=' + t.subjectId + '&se=' + t.se + '&ep=' + t.ep + '&detailPath=' + dp + '&streamSignType=1';
-      const r = await fetch(url, { headers: { accept: 'application/json' } });
-      const j = await r.json();
-      const d = (j && j.data) || {};
-      const streams = d.streams || [];
-      const s1080 = streams.find((x) => String(x.resolutions) === '1080' && x.url) ||
-                    streams.find((x) => x.url);
-      if (!s1080) return; // still no streams (session-gated); nothing more we can do
+    let s1080 = null;
+    if (stashedStream && stashedStream.url) {
+      s1080 = stashedStream;
+    } else {
+      try {
+        const dp = encodeURIComponent((location.pathname || '').replace(/^\//, ''));
+        const url = API_BASE + '/subject/play?subjectId=' + t.subjectId + '&se=' + t.se + '&ep=' + t.ep + '&detailPath=' + dp + '&streamSignType=1';
+        const r = await fetch(url, { headers: { accept: 'application/json' } });
+        const j = await r.json();
+        const d = (j && j.data) || {};
+        const streams = d.streams || [];
+        s1080 = streams.find((x) => String(x.resolutions) === '1080' && x.url) ||
+                  streams.find((x) => x.url) || null;
+      } catch (e) { /* next poll */ }
+    }
+    if (!s1080 || !s1080.url) return; // still no streams; nothing more we can do
 
-      // find the player container and drop a real <video> into it
-      const host = document.querySelector('.player-container') || document.querySelector('video, .video-wrap')?.parentElement;
-      if (!host) return;
-      const vid = document.createElement('video');
-      vid.src = s1080.url;
-      vid.controls = true;
-      vid.autoplay = true;
-      vid.style.cssText = 'width:100%;max-height:740px;background:#000;aspect-ratio:16/9';
-      host.appendChild(vid);
-      vid.play().catch(function () { });
-    } catch (e) { /* next poll */ }
+    // find the player container and drop a real <video> into it
+    const host = document.querySelector('.player-container') || document.querySelector('video, .video-wrap')?.parentElement;
+    if (!host) return;
+    const vid = document.createElement('video');
+    vid.src = s1080.url;
+    vid.controls = true;
+    vid.autoplay = true;
+    vid.style.cssText = 'width:100%;max-height:740px;background:#000;aspect-ratio:16/9';
+    host.appendChild(vid);
+    vid.play().catch(function () { });
   }
 
   // --- toggle bridge ---
@@ -259,7 +294,7 @@
     setTimeout(forcePlayerMount, 6000);
     try {
       window.addEventListener('storage', function (e) {
-        if (e.key === 'playHistory') lastUpgradedKey = null;
+        if (e.key === 'playHistory') { lastUpgradedKey = null; Object.keys(upgradeAttempts).forEach(function (k) { delete upgradeAttempts[k]; }); }
       });
     } catch (e) { }
   }
