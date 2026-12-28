@@ -169,6 +169,49 @@
     } catch (e) { }
   }
 
+  // --- v1.8.1: quality upgrade ------------------------------------------
+  // even with every resolution unlocked the player auto-picks the cheapest
+  // tier (480p) from its own bandwidth heuristic - nothing in the payload
+  // forces it higher. so once the metadata is there we swap the src to the
+  // best unlocked stream ourselves. runs in MAIN world because that's where
+  // the stashed stream and the player live together.
+  const QUALITY_TARGET = 1080;
+  const MIN_MAIN_DURATION = 300; // skip trailers/ads, they're short on purpose
+  const swapAttempts = new WeakMap(); // video element -> attempts used
+  const MAX_SWAP_ATTEMPTS = 3;
+
+  function upgradeQuality() {
+    if (!isActive()) return;
+    const best = window.__mbUnlockedStream;
+    if (!best || !best.url) return;
+    const bestRes = parseInt(String(best.resolutions || '').split(',')[0], 10) || 0;
+    if (bestRes < QUALITY_TARGET) return; // nothing better exists for this title
+    // DASH/HLS need MSE to play; a bare <video>.src swap only works for MP4.
+    // if the best entry isn't one, leave it to the site's own player.
+    if (!/\.mp4(\?|$)/i.test(best.url)) return;
+
+    document.querySelectorAll('video').forEach(function (v) {
+      if (v.readyState < 1) return; // no metadata yet
+      // trailers/ads are short by design; only touch the actual feature
+      if (v.duration > 0 && v.duration < MIN_MAIN_DURATION) return;
+      if (v.videoHeight >= QUALITY_TARGET) return; // already on target
+      const used = swapAttempts.get(v) || 0;
+      if (used >= MAX_SWAP_ATTEMPTS) return;
+      // already playing the stashed stream? nothing to do
+      if ((v.currentSrc || v.src || '') === best.url) return;
+      swapAttempts.set(v, used + 1);
+      try {
+        v.pause();
+        try { v.srcObject = null; } catch (e) { }
+        v.removeAttribute('src');
+        v.load();
+        v.src = best.url;
+        v.play().catch(function () { });
+      } catch (e) { /* next tick */ }
+    });
+  }
+  setInterval(upgradeQuality, 2000);
+
   function rewriteDetail(json) {
     try {
       const j = JSON.parse(json);

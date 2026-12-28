@@ -8,7 +8,6 @@
   let enabled = true;
   let timers = [];
   let observer = null;
-  let lastUpgradedKey = null;
 
   // --- paywall / trial bar watchdog ---
   function killPaywall() {    let killed = 0;
@@ -144,78 +143,23 @@
     return targetFromHistory() || targetFromNuxt();
   }
 
-  // --- auto 1080p upgrade ---
-  // v1.8.0: re-fetching /subject/play from the isolated world comes back
-  // stripped (single placeholder stream, no auth headers), so prefer the
-  // unlocked stream inject.js stashed while rewriting the real response.
-  // lastUpgradedKey changes when you switch episodes, which re-arms this.
-  let stashedStream = null;
-  function readStash() {
-    // poll localStorage as well as the event: the play response can land
-    // before or after this script loads, and the two orders differ by race
+  // --- shared unlocked-stream hand-off -----------------------------------
+  // inject.js (MAIN world) sees the rewritten /subject/play response and
+  // stashes the best unlocked stream. this script lives in the isolated
+  // world, so it reads the stash from localStorage when it needs a stream
+  // URL of its own (player-mount fallback below).
+  function getStashedStream() {
     try {
       const raw = localStorage.getItem('mbUnlockedStream');
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && parsed.url) stashedStream = parsed;
-      }
-    } catch (e) { }
-  }
-  readStash();
-  window.addEventListener('mbUnlockedStream', function (e) {
-    if (e && e.detail && e.detail.url) stashedStream = e.detail;
-  });
-
-  // v1.8.0: the player owns its <video> and can reset src back to the free
-  // tier after we swap, so allow a few retries per target instead of giving
-  // up on the first attempt.
-  const upgradeAttempts = {};
-  const MAX_UPGRADE_ATTEMPTS = 3;
-
-  async function upgradeTo1080() {
-    const v = document.querySelector('video');
-    if (!v) return;
-    const t = currentTarget();
-    if (!t) return;
-    const key = t.subjectId + '_' + t.se + '_' + t.ep;
-    // already on 1080 for this target? done
-    if (v.videoWidth >= 1920 && v.videoHeight >= 1080) {
-      lastUpgradedKey = key;
-      return;
-    }
-    if ((upgradeAttempts[key] || 0) >= MAX_UPGRADE_ATTEMPTS) return;
-
-    let s1080 = null;
-    if (stashedStream && stashedStream.url) {
-      s1080 = stashedStream;
-    } else {
-      try {
-        const dp = encodeURIComponent((location.pathname || '').replace(/^\//, ''));
-        const url = API_BASE + '/subject/play?subjectId=' + t.subjectId + '&se=' + t.se + '&ep=' + t.ep + '&detailPath=' + dp + '&streamSignType=1';
-        const r = await fetch(url, { headers: { accept: 'application/json' } });
-        const j = await r.json();
-        const streams = (j.data && j.data.streams) || [];
-        s1080 = streams.find((x) => String(x.resolutions) === '1080' && x.url) || null;
-      } catch (e) { /* next poll */ }
-    }
-    if (!s1080 || !s1080.url) return; // no usable stream for this one, leave it alone
-
-    upgradeAttempts[key] = (upgradeAttempts[key] || 0) + 1;
-    lastUpgradedKey = key;
-    v.pause();
-    try { v.srcObject = null; } catch (e) { }
-    v.removeAttribute('src');
-    v.load();
-    v.src = s1080.url;
-    v.play().catch(function () { });
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && parsed.url ? parsed : null;
+    } catch (e) { return null; }
   }
 
-  function tryUpgrade() {
-    if (!enabled) return;
-    readStash();
-    const v = document.querySelector('video');
-    if (v && v.readyState >= 1) upgradeTo1080();
-  }
+  // v1.8.1: the 1080p swap itself lives in inject.js (MAIN world) - it sees
+  // the rewritten response and the player from the same context, and that is
+  // where it actually stuck. this script only keeps the no-player fallback.
 
   // v1.7.1: when the site rendered the premium gate instead of the player,
   // killing the gate may leave no video element at all. if the gate was just
@@ -223,15 +167,13 @@
   // ourselves and mount the stream directly into the player area.
   async function forcePlayerMount() {
     const v = document.querySelector('video');
-    if (v) return; // site mounted its own player, upgradeTo1080 handles it
+    if (v) return; // site mounted its own player, inject.js handles quality
     const gateGone = document.querySelector('section.premium-content-gate, [class*=premium-content-gate]') === null;
     if (!gateGone) return;
     const t = currentTarget();
     if (!t) return;
-    let s1080 = null;
-    if (stashedStream && stashedStream.url) {
-      s1080 = stashedStream;
-    } else {
+    let s1080 = getStashedStream();
+    if (!s1080) {
       try {
         const dp = encodeURIComponent((location.pathname || '').replace(/^\//, ''));
         const url = API_BASE + '/subject/play?subjectId=' + t.subjectId + '&se=' + t.se + '&ep=' + t.ep + '&detailPath=' + dp + '&streamSignType=1';
@@ -288,15 +230,8 @@
     observer = new MutationObserver(sweep);
     observer.observe(document.documentElement, { childList: true, subtree: true });
     timers.push(setInterval(sweep, 800));
-    timers.push(setInterval(tryUpgrade, 3000));
     timers.push(setInterval(forcePlayerMount, 5000));
-    setTimeout(tryUpgrade, 2500);
     setTimeout(forcePlayerMount, 6000);
-    try {
-      window.addEventListener('storage', function (e) {
-        if (e.key === 'playHistory') { lastUpgradedKey = null; Object.keys(upgradeAttempts).forEach(function (k) { delete upgradeAttempts[k]; }); }
-      });
-    } catch (e) { }
   }
 
   function stop() {
