@@ -15,7 +15,7 @@ A tiny Chrome extension that handles the premium unlock automatically so you can
 
 All MovieBox mirrors in one install:
 
-`themoviebox.xyz` · `netfilm.world` · `123movienow.cc` · `themoviebox.app` · `movieboxonline.net` · `moviebox.co` · `downloadmoviebox.com`
+`themoviebox.xyz` · `netfilm.world` · `123movienow.cc` · `themoviebox.app` · `movieboxonline.net` · `moviebox.co` · `downloadmoviebox.com` · `moviebox01.com`
 
 ## 📥 Install (2 minutes, one command)
 
@@ -89,6 +89,7 @@ Manifest V3 · JavaScript · Chrome / Edge / Brave
 
 ## 📄 Changelog
 
+**v1.8.2** — Added `moviebox01.com` to the supported mirrors (host permissions, both content-script match lists, adblock initiator scoping, docs). Verified live on that domain: unlock headers go out as `X-Vip-Restrict: 0` / `X-Source: hola`, all resolutions return unlocked with URLs, playback reaches 1920×1080, zero `[data-vip-locked]` badges.
 **v1.8.1** — 1080p actually plays now. v1.8.0 unlocked every resolution server-side but the player still auto-picked the cheapest tier (480p) from its own bandwidth heuristic, and nothing in the payload forces it higher. The swap now lives in `inject.js` (MAIN world, where the stashed stream and the player share a context): once metadata is there it points `<video>` at the best unlocked MP4, skipping trailers/ads and retrying up to 3× per element if the player resets `src`. DASH/HLS entries are left to the site's player since a bare `src` swap can't drive them without MSE. The duplicate upgrade path in `content.js` was removed so the two swappers can't fight; it keeps only the no-player mount fallback. Verified live: playback reaches 1920×800 on the "1080" entry and keeps running.
 **v1.8.0** — Rebuilt against the site's current gate. The old flag-flipping alone stopped working: the server now withholds the 1080p URL entirely (`url:""`), caps `playConfig.maxResolution` at 480, and adds `adUnlockRequired`/`unlockEpisodeCount`/`requiredVipLevel`. Root cause found in the site's own bundle: it checks for a native-app bridge (`window.hola_navigator` / `window.lookr_navigator`) and, when present, sends `X-Vip-Restrict: 0` + `X-Source: hola` and unlocks every resolution server-side. This version defines a no-op bridge stub at `document_start`, so the site takes its own app code path — verified live: all resolutions returned unlocked with URLs, playback runs past the 360s preview mark, zero `[data-vip-locked]` badges. Also: response rewrites now cover `playConfig.maxResolution`, per-stream/dash/hls `vipLocked`, `adUnlockRequired`, `unlockEpisodeCount`, `requiredVipLevel`, and `subject.accessStrategy`; the unlocked best stream is stashed for `content.js` (its isolated-world re-fetch comes back stripped); 1080p swap retries up to 3× per title because the player can reset `src`.
 **v1.7.1** — Playback fix. The site now renders a "Premium Content" gate inside the player instead of a video, and gates the stream response itself. Added: removal of the new premium-content-gate section, rewriting of the /subject/play response (vipLocked, limited, freeNum), injecting a free accessStrategy when the detail API returns null, and a direct-stream fallback that mounts a native player if no video element appears after the gate is removed.
