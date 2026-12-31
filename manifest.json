@@ -1,9 +1,12 @@
 {
   "manifest_version": 3,
   "name": "MovieBox VIP Unlocker",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "description": "Auto-applies the app-shell unlock path, kills the paywall modal/trial bar, upgrades playback to 1080p, and blocks verified ads/popunders/trackers on MovieBox and all mirror domains. Personal-use.",
-  "permissions": ["declarativeNetRequest", "storage", "alarms", "downloads"],
+  "permissions": [
+    "declarativeNetRequest",
+    "storage"
+  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -77,7 +80,9 @@
         "*://moviebox01.com/*",
         "*://*.moviebox01.com/*"
       ],
-      "js": ["inject.js"],
+      "js": [
+        "inject.js"
+      ],
       "run_at": "document_start",
       "world": "MAIN"
     },
@@ -100,7 +105,9 @@
         "*://moviebox01.com/*",
         "*://*.moviebox01.com/*"
       ],
-      "js": ["content.js"],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle"
     }
   ]
